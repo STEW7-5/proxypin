@@ -70,6 +70,13 @@ class ConnectionHandler(
     @Throws(IOException::class)
     private fun handleUDPPacket(clientPacketData: ByteBuffer, ipHeader: IP4Header) {
         val udpHeader = UDPPacketFactory.createUDPHeader(clientPacketData)
+        // Drop QUIC (HTTP/3 over UDP 443/8443) so apps immediately fall back to capturable TCP HTTPS
+        if (udpHeader.destinationPort == 443 || udpHeader.destinationPort == 8443) {
+            val destIp = intToIPAddress(ipHeader.destinationIP)
+            if (!shouldBypassProxy(destIp)) {
+                return
+            }
+        }
         var connection = manager.getConnection(
             Protocol.UDP,
             ipHeader.destinationIP, udpHeader.destinationPort,
@@ -102,11 +109,20 @@ class ConnectionHandler(
      * 是否支持协议
      */
     private val methods: List<String> =
-        mutableListOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "PROPFIND", "REPORT")
+        mutableListOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "PROPFIND", "REPORT", "PRI ")
+
+    private val domainIpCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     private fun supperProtocol(packetData: ByteBuffer): Boolean {
         val position = packetData.position()
-        //判断是否是ssl握手
+        val remaining = packetData.remaining()
+        // Match BOTH full ClientHello AND fragmented TLS handshake records (e.g. Chrome/OkHttp PQ >1460B)
+        if (remaining >= 1 && packetData[position].toInt() == 0x16) {
+            if (remaining == 1 || packetData[position + 1].toInt() == 0x03) {
+                packetData.position(position)
+                return true
+            }
+        }
         if (isTLSClientHello(packetData)) {
             packetData.position(position)
             return true
@@ -191,14 +207,21 @@ class ConnectionHandler(
                         return true
                     }
 
-                    // 尝试解析域名为IP地址进行比较
-                    try {
-                        val address = InetAddress.getByName(trimmedDomain)
-                        if (address.hostAddress == destinationIP) {
-                            return true
+                    // Cached lookup avoids blocking VPN packet thread on every TCP SYN
+                    val cachedIp = domainIpCache[trimmedDomain]
+                    if (cachedIp != null) {
+                        if (cachedIp == destinationIP) return true
+                    } else {
+                        try {
+                            val address = InetAddress.getByName(trimmedDomain)
+                            val resolved = address.hostAddress
+                            if (resolved != null) {
+                                domainIpCache[trimmedDomain] = resolved
+                                if (resolved == destinationIP) return true
+                            }
+                        } catch (e: Exception) {
+                            domainIpCache[trimmedDomain] = ""
                         }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Error resolving domain $trimmedDomain: ${e.message}")
                     }
                 }
             } catch (e: Exception) {

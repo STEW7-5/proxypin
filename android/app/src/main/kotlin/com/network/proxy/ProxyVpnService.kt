@@ -91,6 +91,9 @@ class ProxyVpnService : VpnService(), ProtectSocket {
         @Volatile
         var isRunning = false
 
+        @Volatile
+        var currentInstance: ProxyVpnService? = null
+
         var host: String? = null
         var port: Int = 9099
         var allowApps: ArrayList<String>? = null
@@ -158,9 +161,19 @@ class ProxyVpnService : VpnService(), ProtectSocket {
         super.onRevoke()
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        currentInstance = this
+    }
+
     override fun onDestroy() {
         disconnect()
+        if (currentInstance === this) currentInstance = null
         super.onDestroy()
+    }
+
+    fun disconnectNow() {
+        disconnect()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -202,6 +215,7 @@ class ProxyVpnService : VpnService(), ProtectSocket {
     private fun disconnectLocked() {
         // 先更新状态，等待生命周期锁的迟到回调随后会直接返回。
         isRunning = false
+        if (currentInstance === this) currentInstance = null
         unregisterNetworkCallback()
         try {
             ConnectionManager.instance.closeAll()
@@ -637,6 +651,15 @@ class ProxyVpnService : VpnService(), ProtectSocket {
             .addRoute("0.0.0.0", 0)
             .setSession(baseContext.applicationInfo.name)
             .setBlocking(true)
+
+        // Capture IPv6 default route as sinkhole so dual-stack apps immediately fall back to IPv4
+        // and never bypass ProxyPin over IPv6.
+        try {
+            build.addAddress("fdfe:dcba:9876::1", 126)
+            build.addRoute("::", 0)
+        } catch (e: Exception) {
+            Log.w("ProxyVpnService", "Failed to add IPv6 sinkhole route", e)
+        }
 
         // 处理 proxyPassDomains 中的 CIDR 格式，添加到 excludeRoute
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && config.proxyPassDomains != null) {

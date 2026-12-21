@@ -102,7 +102,7 @@ class _RootCaptureSheetState extends State<RootCaptureSheet> {
         }
         // Stop VPN mode if active so VPN & Root capture never conflict.
         if (Vpn.isVpnStarted) {
-          Vpn.stopVpn();
+          await Vpn.stopVpn();
         }
 
         final res = await RootCapture.start(

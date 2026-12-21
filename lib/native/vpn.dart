@@ -33,9 +33,13 @@ class Vpn {
     isVpnStarted = true;
   }
 
-  static void stopVpn() {
-    proxyVpnChannel.invokeMethod("stopVpn");
+  static Future<void> stopVpn() async {
     isVpnStarted = false;
+    try {
+      await proxyVpnChannel.invokeMethod("stopVpn");
+    } catch (e) {
+      logger.w("stopVpn error: $e");
+    }
   }
 
   //重启vpn

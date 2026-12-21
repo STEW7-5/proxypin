@@ -17,7 +17,10 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:proxypin/l10n/app_localizations.dart';
 import 'package:proxypin/native/installed_apps.dart';
+import 'package:proxypin/native/root_capture.dart';
 import 'package:proxypin/native/vpn.dart';
+import 'package:proxypin/ui/configuration.dart';
+import 'package:proxypin/utils/ip.dart';
 import 'package:proxypin/network/bin/configuration.dart';
 import 'package:proxypin/network/bin/server.dart';
 import 'package:proxypin/ui/component/widgets.dart';
@@ -76,13 +79,28 @@ class _AppWhitelistState extends State<AppWhitelist> {
     }
   }
 
+  Future<void> _applyFilterChanges() async {
+    configuration.flushConfig();
+    if (RootCapture.isActive.value) {
+      final cfg = AppConfiguration.current;
+      await RootCapture.start(
+        port: widget.proxyServer.port,
+        configuration: configuration,
+        blockQuic: cfg?.rootBlockQuic ?? true,
+        blockIpv6: cfg?.rootBlockIpv6 ?? true,
+        captureLan: cfg?.rootCaptureLan ?? false,
+        enableSystemProxyFallback: cfg?.rootHttpProxyFallback ?? false,
+      );
+    } else if (Vpn.isVpnStarted) {
+      final host = await localIp(readCache: false);
+      Vpn.restartVpn(host, widget.proxyServer.port, configuration);
+    }
+  }
+
   @override
   void dispose() {
     if (changed) {
-      configuration.flushConfig();
-      if (Vpn.isVpnStarted) {
-        Vpn.restartVpn("127.0.0.1", widget.proxyServer.port, configuration);
-      }
+      _applyFilterChanges();
     }
     super.dispose();
   }
@@ -235,13 +253,28 @@ class _AppBlacklistState extends State<AppBlacklist> {
     }
   }
 
+  Future<void> _applyFilterChanges() async {
+    configuration.flushConfig();
+    if (RootCapture.isActive.value) {
+      final cfg = AppConfiguration.current;
+      await RootCapture.start(
+        port: widget.proxyServer.port,
+        configuration: configuration,
+        blockQuic: cfg?.rootBlockQuic ?? true,
+        blockIpv6: cfg?.rootBlockIpv6 ?? true,
+        captureLan: cfg?.rootCaptureLan ?? false,
+        enableSystemProxyFallback: cfg?.rootHttpProxyFallback ?? false,
+      );
+    } else if (Vpn.isVpnStarted) {
+      final host = await localIp(readCache: false);
+      Vpn.restartVpn(host, widget.proxyServer.port, configuration);
+    }
+  }
+
   @override
   void dispose() {
     if (changed) {
-      configuration.flushConfig();
-      if (Vpn.isVpnStarted) {
-        Vpn.restartVpn("127.0.0.1", widget.proxyServer.port, configuration);
-      }
+      _applyFilterChanges();
     }
     super.dispose();
   }

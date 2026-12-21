@@ -41,10 +41,18 @@ class PictureInPicturePlugin : AndroidFlutterPlugin() {
                 return
             }
 
-            val isRunning = ProxyVpnService.isRunning
+            val rootActive = RootCapturePlugin.isRunning
+            val vpnActive = ProxyVpnService.isRunning
+            val isRunning = vpnActive || rootActive
 
-            if (isRunning) {
-                activity.startService(ProxyVpnService.stopVpnIntent(activity))
+            if (rootActive) {
+                channel?.invokeMethod("toggleRootCapture", null)
+            } else if (vpnActive) {
+                ProxyVpnService.isRunning = false
+                Thread {
+                    try { ProxyVpnService.currentInstance?.disconnectNow() } catch (_: Exception) {}
+                    try { activity.startService(ProxyVpnService.stopVpnIntent(activity)) } catch (_: Exception) {}
+                }.start()
             } else {
                 val host = proxyHost ?: return
                 val port = proxyPort ?: return
@@ -72,7 +80,6 @@ class PictureInPicturePlugin : AndroidFlutterPlugin() {
                 }
             }
 
-            //设置画中画参数
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 updatePictureInPictureParams(!isRunning)
             }
@@ -97,7 +104,7 @@ class PictureInPicturePlugin : AndroidFlutterPlugin() {
                         disallowApps = call.argument<ArrayList<String>>("disallowApps")
                         setSystemProxy = call.argument<Boolean>("setSystemProxy") ?: true
 
-                        val param = updatePictureInPictureParams(ProxyVpnService.isRunning)
+                        val param = updatePictureInPictureParams(ProxyVpnService.isRunning || RootCapturePlugin.isRunning)
                         if (!registerBroadcast) {
                             registerBroadcast = true
                             ContextCompat.registerReceiver(

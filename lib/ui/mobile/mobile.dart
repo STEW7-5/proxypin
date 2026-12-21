@@ -97,13 +97,9 @@ class MobileHomeState extends State<MobileHomePage> implements EventListener, Li
   AppLocalizations get localizations => AppLocalizations.of(context)!;
 
   bool _isCaptureOrLocalRequest(Channel channel) {
-    if (Vpn.isVpnStarted || RootCapture.isActive.value) return true;
-    try {
-      final host = channel.remoteSocketAddress.host;
-      return host == '127.0.0.1' || host == '::1' || host == '::ffff:127.0.0.1' || host == 'localhost';
-    } catch (_) {
-      return false;
-    }
+    // Strictly require active VPN or Root capture so stopping capture NEVER logs stray traffic
+    // (including apps routed to 127.0.0.1 via leftover system HTTP proxy settings).
+    return Vpn.isVpnStarted || RootCapture.isActive.value;
   }
 
   @override
@@ -297,7 +293,7 @@ class MobileHomeState extends State<MobileHomePage> implements EventListener, Li
   }
 
   Future<bool> enterPictureInPicture() async {
-    if (Vpn.isVpnStarted) {
+    if (Vpn.isVpnStarted || RootCapture.isActive.value) {
       if (!Platform.isAndroid || !(await (AppConfiguration.instance)).pipEnabled.value) {
         return false;
       }
@@ -338,9 +334,10 @@ class MobileHomeState extends State<MobileHomePage> implements EventListener, Li
       // 系统退出画中画时直接移除对应路由，避免 maybePop 检查尚未初始化的 PopScope。
       Navigator.of(context).removeRoute(route!);
     }
-    Vpn.isRunning().then((value) {
-      Vpn.isVpnStarted = value;
-      SocketLaunch.startStatus.value = ValueWrap.of(value);
+    Future.wait([Vpn.isRunning(), RootCapture.isRunning()]).then((results) {
+      Vpn.isVpnStarted = results[0];
+      final active = results[0] || results[1];
+      SocketLaunch.startStatus.value = ValueWrap.of(active);
     });
   }
 
@@ -491,7 +488,7 @@ class RequestPageState extends State<RequestPage> {
                           if (!proxyServer.isRunning) {
                             await proxyServer.start();
                           }
-                          if (Vpn.isVpnStarted) Vpn.stopVpn();
+                          if (Vpn.isVpnStarted) await Vpn.stopVpn();
                           final res = await RootCapture.start(
                             port: proxyServer.port,
                             configuration: proxyServer.configuration,
@@ -525,11 +522,13 @@ class RequestPageState extends State<RequestPage> {
                         Vpn.startVpn(host, port, proxyServer.configuration, ipProxy: remoteDevice.value.ipProxy);
                       },
                       onStop: () async {
+                        Vpn.isVpnStarted = false;
                         if (RootCapture.isActive.value) {
                           await RootCapture.stop();
                         }
-                        Vpn.stopVpn();
+                        await Vpn.stopVpn();
                         proxyServer.closeNonLoopbackConnections();
+                        SocketLaunch.startStatus.value = ValueWrap.of(false);
                       },
                     ),
                   ),

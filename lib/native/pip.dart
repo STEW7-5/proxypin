@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:proxypin/native/root_capture.dart';
 import 'package:proxypin/native/vpn.dart';
 import 'package:proxypin/network/util/logger.dart';
 import 'package:proxypin/ui/launch/launch.dart';
@@ -15,12 +16,18 @@ class PictureInPicture {
     ..setMethodCallHandler((call) async {
       logger.d("pictureInPicture MethodCallHandler ${call.method}");
       if (call.method == 'cleanSession') {
-        MobileApp.requestStateKey.currentState?.clean();
+        MobileApp.requestStateKey.currentState?.clean(clearDb: true);
+      } else if (call.method == 'toggleRootCapture') {
+        if (RootCapture.isActive.value) {
+          await RootCapture.stop();
+          SocketLaunch.startStatus.value = ValueWrap.of(Vpn.isVpnStarted);
+        }
       } else if (call.method == 'exitPictureInPictureMode') {
         inPip = false;
-        Vpn.isRunning().then((value) {
-          Vpn.isVpnStarted = value;
-          SocketLaunch.startStatus.value = ValueWrap.of(value);
+        Future.wait([Vpn.isRunning(), RootCapture.isRunning()]).then((results) {
+          Vpn.isVpnStarted = results[0];
+          final active = results[0] || results[1];
+          SocketLaunch.startStatus.value = ValueWrap.of(active);
         });
       }
 

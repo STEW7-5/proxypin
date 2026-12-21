@@ -21,6 +21,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_toastr/flutter_toastr.dart';
 import 'package:proxypin/l10n/app_localizations.dart';
+import 'package:proxypin/native/root_capture.dart';
 import 'package:proxypin/native/vpn.dart';
 import 'package:proxypin/network/bin/server.dart';
 import 'package:proxypin/network/util/logger.dart';
@@ -274,10 +275,11 @@ class _SocketLaunchState extends State<SocketLaunch> with WindowListener, Widget
         });
       }
 
-      if (Platforms.isMobile() && started == false) {
-        Vpn.isRunning().then((value) {
-          Vpn.isVpnStarted = value;
-          SocketLaunch.startStatus.value = ValueWrap.of(value);
+      if (Platforms.isMobile()) {
+        Future.wait([Vpn.isRunning(), RootCapture.isRunning()]).then((results) {
+          Vpn.isVpnStarted = results[0];
+          final active = results[0] || results[1];
+          SocketLaunch.startStatus.value = ValueWrap.of(active);
         });
       }
     }
@@ -329,8 +331,8 @@ class _SocketLaunchState extends State<SocketLaunch> with WindowListener, Widget
     if (_exitRequest != null) return;
     if (started) {
       if (!widget.serverLaunch) {
-        widget.onStop?.call();
         _updateStarted(false);
+        await widget.onStop?.call();
         return;
       }
 

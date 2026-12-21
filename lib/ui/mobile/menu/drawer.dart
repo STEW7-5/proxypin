@@ -174,7 +174,7 @@ class DrawerWidget extends StatelessWidget {
                                 return;
                               }
                               if (next == 'root') {
-                                Vpn.stopVpn();
+                                await Vpn.stopVpn();
                                 if (!proxyServer.isRunning) await proxyServer.start();
                                 final res = await RootCapture.start(
                                   port: proxyServer.port,

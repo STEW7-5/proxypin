@@ -42,8 +42,10 @@ class VpnServicePlugin : AndroidFlutterPlugin() {
                 }
 
                 "stopVpn" -> {
-                    stopVpn()
-                    result.success(null)
+                    Thread {
+                        stopVpnSync()
+                        activity.runOnUiThread { result.success(true) }
+                    }.start()
                 }
 
                 "restartVpn" -> {
@@ -54,9 +56,17 @@ class VpnServicePlugin : AndroidFlutterPlugin() {
                     val setSystemProxy = call.argument<Boolean>("setSystemProxy") ?: true
                     val proxyPassDomains = call.argument<ArrayList<String>>("proxyPassDomains")
 
-                    stopVpn()
-                    startVpn(host!!, port!!, allowApps, disallowApps, setSystemProxy, proxyPassDomains)
-                    result.success(null)
+                    if (host == null || port == null) {
+                        result.error("INVALID_ARGS", "host or port is null", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        stopVpnSync()
+                        activity.runOnUiThread {
+                            startVpn(host, port, allowApps, disallowApps, setSystemProxy, proxyPassDomains)
+                            result.success(true)
+                        }
+                    }.start()
                 }
 
                 else -> {
@@ -90,9 +100,18 @@ class VpnServicePlugin : AndroidFlutterPlugin() {
     }
 
     /**
-     * 停止vpn服务
+     * 停止vpn服务 (synchronous teardown so capture stops immediately)
      */
-    private fun stopVpn() {
-        activity.startService(ProxyVpnService.stopVpnIntent(activity))
+    private fun stopVpnSync() {
+        ProxyVpnService.isRunning = false
+        try {
+            ProxyVpnService.currentInstance?.disconnectNow()
+        } catch (_: Exception) {}
+        try {
+            activity.stopService(android.content.Intent(activity, ProxyVpnService::class.java))
+        } catch (_: Exception) {}
+        try {
+            activity.startService(ProxyVpnService.stopVpnIntent(activity))
+        } catch (_: Exception) {}
     }
 }

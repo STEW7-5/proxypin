@@ -310,21 +310,25 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
         }
         script.appendLine("\$IPT -t nat -I OUTPUT 1 -j $NAT_CHAIN || exit 16")
 
-        // Optional QUIC (UDP 443) rejection -> forces HTTP/3 apps to fall back to TCP HTTPS
+        // Optional QUIC (UDP 443,8443) rejection -> forces HTTP/3 apps to fall back to TCP HTTPS
         if (blockQuic) {
             script.appendLine("\$IPT -N $FILTER_CHAIN 2>/dev/null || \$IPT -F $FILTER_CHAIN")
             script.appendLine("\$IPT -A $FILTER_CHAIN -m owner --uid-owner $myUid -j RETURN || exit 13")
             if (allowUids.isNotEmpty()) {
                 for (uid in allowUids) {
-                    script.appendLine("\$IPT -A $FILTER_CHAIN -p udp --dport 443 -m owner --uid-owner $uid -j REJECT --reject-with icmp-port-unreachable || \$IPT -A $FILTER_CHAIN -p udp --dport 443 -m owner --uid-owner $uid -j DROP")
+                    for (qp in QUIC_PORTS) {
+                        script.appendLine("\$IPT -A $FILTER_CHAIN -p udp --dport $qp -m owner --uid-owner $uid -j REJECT --reject-with icmp-port-unreachable || \$IPT -A $FILTER_CHAIN -p udp --dport $qp -m owner --uid-owner $uid -j DROP")
+                    }
                 }
             } else {
                 for (uid in disallowUids) {
                     script.appendLine("\$IPT -A $FILTER_CHAIN -m owner --uid-owner $uid -j RETURN")
                 }
-                script.appendLine("\$IPT -A $FILTER_CHAIN -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable || \$IPT -A $FILTER_CHAIN -p udp --dport 443 -j DROP")
+                for (qp in QUIC_PORTS) {
+                    script.appendLine("\$IPT -A $FILTER_CHAIN -p udp --dport $qp -j REJECT --reject-with icmp-port-unreachable || \$IPT -A $FILTER_CHAIN -p udp --dport $qp -j DROP")
+                }
             }
-            script.appendLine("\$IPT -I OUTPUT 1 -j $FILTER_CHAIN")
+            script.appendLine("\$IPT -I OUTPUT 1 -j $FILTER_CHAIN || exit 17")
         }
 
         // Optional IPv6 leak guard so apps fall back to IPv4 captured path
@@ -366,8 +370,8 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
             )
         }
 
-        // Optional fallback global http_proxy setting (never overwrite original backup)
-        if (setHttpProxyFallback) {
+        // Optional fallback global http_proxy setting (skip when whitelist active so global proxy never leaks other apps)
+        if (setHttpProxyFallback && allowUids.isEmpty()) {
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             if (!prefs.getBoolean(KEY_PROXY_TOUCHED, false)) {
                 val prevRes = execSu("settings get global http_proxy", 5)
@@ -391,9 +395,14 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
         } catch (e: Exception) {
             Log.w(TAG, "Foreground service start failed", e)
         }
+        val filterDesc = when {
+            allowUids.isNotEmpty() -> "Whitelist: ${allowApps.size} app(s) / ${allowUids.size} UID(s)"
+            disallowUids.isNotEmpty() -> "Blacklist: ${disallowUids.size} UID(s) excluded"
+            else -> "All apps"
+        }
         return mapOf(
             "success" to true,
-            "message" to "Root capture active on port $port (no VPN)"
+            "message" to "Root capture active on :$port ($filterDesc)"
         )
     }
 
