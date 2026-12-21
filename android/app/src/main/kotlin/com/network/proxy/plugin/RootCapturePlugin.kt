@@ -44,7 +44,11 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
         private const val PREFS_NAME = "proxypin_root_capture"
         private const val KEY_ACTIVE = "root_capture_active"
         private const val KEY_PREV_PROXY = "prev_global_http_proxy"
+        private const val KEY_PREV_PROXY_HOST = "prev_global_http_proxy_host"
+        private const val KEY_PREV_PROXY_PORT = "prev_global_http_proxy_port"
+        private const val KEY_PREV_PROXY_EXCL = "prev_global_http_proxy_exclusion_list"
         private const val KEY_PROXY_TOUCHED = "http_proxy_touched"
+        private const val KEY_LAST_SET_PORT = "last_set_http_proxy_port"
 
         private const val NAT_CHAIN = "PROXYPIN_NAT"
         private const val FILTER_CHAIN = "PROXYPIN_FILTER"
@@ -67,15 +71,25 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
         channel = MethodChannel(binding.binaryMessenger, CHANNEL).also {
             it.setMethodCallHandler(this)
         }
-        // Crash-safe recovery: if previous process died while root capture was active, clean stale rules.
+        // Crash-safe recovery: if previous process died while root capture was active or left a global proxy behind, clean it.
         val ctx = appContext
         if (ctx != null && !isRunning) {
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            if (prefs.getBoolean(KEY_ACTIVE, false)) {
+            val wasActive = prefs.getBoolean(KEY_ACTIVE, false)
+            val proxyTouched = prefs.getBoolean(KEY_PROXY_TOUCHED, false)
+            if (wasActive || proxyTouched || prefs.contains(KEY_ACTIVE)) {
                 executor.execute {
-                    cleanupRulesInternal()
-                    restoreHttpProxyIfTouched(ctx)
-                    setPrefsActive(ctx, false)
+                    if (isRunning) return@execute
+                    if (wasActive) {
+                        cleanupRulesInternal()
+                    }
+                    if (proxyTouched) {
+                        restoreHttpProxyIfTouched(ctx)
+                    }
+                    cleanupOrphanedLocalProxy(ctx, proxyPort)
+                    if (wasActive) {
+                        setPrefsActive(ctx, false)
+                    }
                 }
             }
         }
@@ -110,6 +124,7 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
                 isRunning = false
                 appContext?.let {
                     restoreHttpProxyIfTouched(it)
+                    cleanupOrphanedLocalProxy(it, proxyPort)
                     setPrefsActive(it, false)
                     RootCaptureForegroundService.stop(it)
                 }
@@ -374,16 +389,30 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
         if (setHttpProxyFallback && allowUids.isEmpty()) {
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             if (!prefs.getBoolean(KEY_PROXY_TOUCHED, false)) {
-                val prevRes = execSu("settings get global http_proxy", 5)
-                if (prevRes.exitCode == 0) {
-                    val prev = prevRes.output.lineSequence().lastOrNull()?.trim() ?: ""
+                val prev = readGlobalProxyState()
+                if (prev != null) {
+                    // Never back up our own orphaned loopback proxy as the original setting.
+                    val isOwnLeftover = (prev.host == "127.0.0.1" || prev.host == "localhost") &&
+                        (prev.port == port.toString() || prev.port == proxyPort.toString() || prev.port == "9099")
                     prefs.edit()
-                        .putString(KEY_PREV_PROXY, if (prev == "null") "" else prev)
+                        .putString(KEY_PREV_PROXY, if (isOwnLeftover) "" else prev.httpProxy)
+                        .putString(KEY_PREV_PROXY_HOST, if (isOwnLeftover) "" else prev.host)
+                        .putString(KEY_PREV_PROXY_PORT, if (isOwnLeftover) "" else prev.port)
+                        .putString(KEY_PREV_PROXY_EXCL, if (isOwnLeftover) "" else prev.exclusionList)
                         .putBoolean(KEY_PROXY_TOUCHED, true)
                         .apply()
                 }
             }
-            execSu("settings put global http_proxy 127.0.0.1:$port", 5)
+            prefs.edit().putInt(KEY_LAST_SET_PORT, port).apply()
+            execSu(
+                "settings put global http_proxy 127.0.0.1:$port; " +
+                "settings put global global_http_proxy_host 127.0.0.1; " +
+                "settings put global global_http_proxy_port $port",
+                6
+            )
+        } else {
+            restoreHttpProxyIfTouched(ctx)
+            cleanupOrphanedLocalProxy(ctx, port)
         }
 
         proxyPort = port
@@ -411,6 +440,7 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
         cleanupRulesInternal()
         if (ctx != null) {
             restoreHttpProxyIfTouched(ctx)
+            cleanupOrphanedLocalProxy(ctx, proxyPort)
             setPrefsActive(ctx, false)
             RootCaptureForegroundService.stop(ctx)
         }
@@ -445,17 +475,125 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
         execSu(script, 15)
     }
 
+    private data class GlobalProxyState(
+        val httpProxy: String,
+        val host: String,
+        val port: String,
+        val exclusionList: String
+    )
+
+    private fun normalizeSetting(raw: String): String {
+        val v = raw.trim()
+        return if (v.isEmpty() || v == "null") "" else v
+    }
+
+    private fun shellQuote(value: String): String = "'${value.replace("'", "'\"'\"'")}'"
+
+    private fun readGlobalProxyState(): GlobalProxyState? {
+        val script = """
+            printf 'HP=%s\n' "${'$'}(settings get global http_proxy 2>/dev/null)"
+            printf 'HOST=%s\n' "${'$'}(settings get global global_http_proxy_host 2>/dev/null)"
+            printf 'PORT=%s\n' "${'$'}(settings get global global_http_proxy_port 2>/dev/null)"
+            printf 'EXCL=%s\n' "${'$'}(settings get global global_http_proxy_exclusion_list 2>/dev/null)"
+        """.trimIndent()
+        val res = execSu(script, 6)
+        if (res.exitCode != 0) return null
+        var hp = ""
+        var host = ""
+        var port = ""
+        var excl = ""
+        for (line in res.output.lineSequence()) {
+            when {
+                line.startsWith("HP=") -> hp = normalizeSetting(line.removePrefix("HP="))
+                line.startsWith("HOST=") -> host = normalizeSetting(line.removePrefix("HOST="))
+                line.startsWith("PORT=") -> port = normalizeSetting(line.removePrefix("PORT="))
+                line.startsWith("EXCL=") -> excl = normalizeSetting(line.removePrefix("EXCL="))
+            }
+        }
+        return GlobalProxyState(hp, host, port, excl)
+    }
+
+    private fun clearGlobalProxy() {
+        // Put ":0" first so ConnectivityService/ProxyTracker clears the in-memory global proxy,
+        // then delete all 4 keys so host/port never linger in Settings.Global.
+        val script = """
+            settings put global http_proxy :0 >/dev/null 2>&1 || true
+            sleep 0.1 2>/dev/null || true
+            settings delete global http_proxy >/dev/null 2>&1 || true
+            settings delete global global_http_proxy_host >/dev/null 2>&1 || true
+            settings delete global global_http_proxy_port >/dev/null 2>&1 || true
+            settings delete global global_http_proxy_exclusion_list >/dev/null 2>&1 || true
+            exit 0
+        """.trimIndent()
+        execSu(script, 8)
+    }
+
     private fun restoreHttpProxyIfTouched(ctx: Context) {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_PROXY_TOUCHED, false)) return
-        val prev = prefs.getString(KEY_PREV_PROXY, "") ?: ""
-        if (prev.isEmpty() || prev == ":0") {
-            execSu("settings delete global http_proxy", 5)
+        val prevProxy = prefs.getString(KEY_PREV_PROXY, "") ?: ""
+        val prevHost = prefs.getString(KEY_PREV_PROXY_HOST, "") ?: ""
+        val prevPort = prefs.getString(KEY_PREV_PROXY_PORT, "") ?: ""
+        val prevExcl = prefs.getString(KEY_PREV_PROXY_EXCL, "") ?: ""
+        val hasPrevProxy = (prevProxy.isNotEmpty() && prevProxy != ":0") ||
+            (prevHost.isNotEmpty() && prevPort.isNotEmpty() && prevPort != "0")
+
+        if (!hasPrevProxy) {
+            clearGlobalProxy()
         } else {
-            val escaped = prev.replace("'", "'\"'\"'")
-            execSu("settings put global http_proxy '$escaped'", 5)
+            val cmds = mutableListOf<String>()
+            if (prevProxy.isNotEmpty() && prevProxy != ":0") {
+                cmds.add("settings put global http_proxy ${shellQuote(prevProxy)}")
+            } else {
+                cmds.add("settings delete global http_proxy")
+            }
+            if (prevHost.isNotEmpty()) {
+                cmds.add("settings put global global_http_proxy_host ${shellQuote(prevHost)}")
+            } else {
+                cmds.add("settings delete global global_http_proxy_host")
+            }
+            if (prevPort.isNotEmpty()) {
+                cmds.add("settings put global global_http_proxy_port ${shellQuote(prevPort)}")
+            } else {
+                cmds.add("settings delete global global_http_proxy_port")
+            }
+            if (prevExcl.isNotEmpty()) {
+                cmds.add("settings put global global_http_proxy_exclusion_list ${shellQuote(prevExcl)}")
+            } else {
+                cmds.add("settings delete global global_http_proxy_exclusion_list")
+            }
+            execSu(cmds.joinToString("; "), 8)
         }
-        prefs.edit().putBoolean(KEY_PROXY_TOUCHED, false).remove(KEY_PREV_PROXY).apply()
+        prefs.edit()
+            .putBoolean(KEY_PROXY_TOUCHED, false)
+            .remove(KEY_PREV_PROXY)
+            .remove(KEY_PREV_PROXY_HOST)
+            .remove(KEY_PREV_PROXY_PORT)
+            .remove(KEY_PREV_PROXY_EXCL)
+            .remove(KEY_LAST_SET_PORT)
+            .apply()
+    }
+
+    private fun cleanupOrphanedLocalProxy(ctx: Context, targetPort: Int) {
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastSetPort = prefs.getInt(KEY_LAST_SET_PORT, -1)
+        val candidatePorts = buildSet {
+            if (targetPort > 0) add(targetPort.toString())
+            if (proxyPort > 0) add(proxyPort.toString())
+            if (lastSetPort > 0) add(lastSetPort.toString())
+            add("9099")
+        }
+        val state = readGlobalProxyState() ?: return
+        val matchesHostPort = (state.host == "127.0.0.1" || state.host == "localhost") &&
+            state.port in candidatePorts
+        val matchesHttpProxy = candidatePorts.any { p ->
+            state.httpProxy == "127.0.0.1:$p" || state.httpProxy == "localhost:$p"
+        }
+        if (matchesHostPort || matchesHttpProxy) {
+            Log.i(TAG, "Clearing orphaned global proxy: host=${state.host} port=${state.port} http_proxy=${state.httpProxy}")
+            clearGlobalProxy()
+            prefs.edit().remove(KEY_LAST_SET_PORT).apply()
+        }
     }
 
     private fun setPrefsActive(ctx: Context, active: Boolean) {
@@ -479,6 +617,9 @@ class RootCapturePlugin : AndroidFlutterPlugin(), MethodChannel.MethodCallHandle
                 echo "System CA count (/system): $(ls /system/etc/security/cacerts 2>/dev/null | wc -l)"
                 echo "Apex CA count (/apex): $(ls /apex/com.android.conscrypt/cacerts 2>/dev/null | wc -l)"
                 echo "iptables version: $(iptables -V 2>&1 || echo MISSING)"
+                echo "Global http_proxy: $(settings get global http_proxy 2>/dev/null)"
+                echo "Global proxy host: $(settings get global global_http_proxy_host 2>/dev/null)"
+                echo "Global proxy port: $(settings get global global_http_proxy_port 2>/dev/null)"
                 echo "nat OUTPUT:"
                 iptables -w 5 -t nat -S OUTPUT 2>/dev/null || echo "  (error)"
                 echo "Active NAT chain:"
