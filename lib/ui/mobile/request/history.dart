@@ -95,6 +95,7 @@ class _MobileHistoryState extends State<MobileHistory> {
   late final MultiSelectListener<String> _selectionListener;
   final MultiSelectController selectionController = MultiSelectController();
   bool _autoOpened = false;
+  List<DbSessionSummary> _dbSessions = [];
 
   @override
   void initState() {
@@ -121,7 +122,15 @@ class _MobileHistoryState extends State<MobileHistory> {
       _storage = storage;
       storage.addListener(_historyListener);
     });
+    _loadDbSessions();
     WidgetsBinding.instance.addPostFrameCallback((_) => _openImportedHistoryIfNeeded());
+  }
+
+  Future<void> _loadDbSessions() async {
+    final sessions = await TrafficDb.instance.loadSessionSummaries();
+    if (mounted) {
+      setState(() => _dbSessions = sessions);
+    }
   }
 
   @override
@@ -188,6 +197,19 @@ class _MobileHistoryState extends State<MobileHistory> {
         for (int i = histories.length - 1; i >= 0; i--) {
           var entry = histories.elementAt(i);
           children.add(buildItem(storage, i, entry));
+        }
+
+        if (_dbSessions.isNotEmpty && !selectionMode) {
+          children.add(Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Text(
+              Localizations.localeOf(context).languageCode == 'zh' ? '数据库历史记录' : 'Database History',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Theme.of(context).colorScheme.primary),
+            ),
+          ));
+          for (final session in _dbSessions) {
+            children.add(_buildDbSessionItem(session));
+          }
         }
 
         return PopScope(
@@ -528,6 +550,42 @@ class _MobileHistoryState extends State<MobileHistory> {
         });
   }
 
+  Widget _buildDbSessionItem(DbSessionSummary session) {
+    return ListTile(
+      dense: true,
+      leading: const Icon(Icons.storage_outlined, size: 20),
+      title: Text(session.sessionDate),
+      subtitle: Text(localizations.historySubtitle(session.count, session.formattedSize)),
+      trailing: IconButton(
+        icon: const Icon(Icons.delete_outline, size: 18),
+        tooltip: localizations.delete,
+        onPressed: () => _deleteDbSession(session),
+      ),
+      onTap: () {
+        Navigator.of(context)
+            .push(MaterialPageRoute(
+              builder: (_) => DbHistoryRecord(session: session, proxyServer: widget.proxyServer),
+            ))
+            .then((_) => _loadDbSessions());
+      },
+      onLongPress: () => _deleteDbSession(session),
+    );
+  }
+
+  void _deleteDbSession(DbSessionSummary session) {
+    showConfirmDialog(
+      context,
+      content: localizations.historyDeleteConfirm,
+      onConfirm: () async {
+        await TrafficDb.instance.deleteByDate(session.sessionDate);
+        if (mounted) {
+          FlutterToastr.show(localizations.deleteSuccess, context);
+          _loadDbSessions();
+        }
+      },
+    );
+  }
+
   //删除
   void deleteHistory(HistoryStorage storage, int index) {
     showDialog(
@@ -656,5 +714,111 @@ class _HistoryRecordState extends State<HistoryRecord> {
   Future<void> export(BuildContext context) async {
     var item = widget.history;
     requestStateKey.currentState?.export(context, item.name);
+  }
+}
+
+class DbHistoryRecord extends StatefulWidget {
+  final DbSessionSummary session;
+  final ProxyServer proxyServer;
+
+  const DbHistoryRecord({super.key, required this.session, required this.proxyServer});
+
+  @override
+  State<DbHistoryRecord> createState() => _DbHistoryRecordState();
+}
+
+class _DbHistoryRecordState extends State<DbHistoryRecord> {
+  final GlobalKey<RequestListState> requestStateKey = GlobalKey<RequestListState>();
+  final GlobalKey<MobileSearchState> searchStateKey = GlobalKey<MobileSearchState>();
+  final MultiSelectController multiSelectController = MultiSelectController();
+  final searchEnabled = ValueNotifier(false);
+  late final Future<List<HttpRequest>> _requestsFuture;
+
+  AppLocalizations get localizations => AppLocalizations.of(context)!;
+
+  @override
+  void initState() {
+    super.initState();
+    _requestsFuture = TrafficDb.instance.loadRequestsByDate(widget.session.sessionDate);
+  }
+
+  @override
+  void dispose() {
+    searchEnabled.dispose();
+    multiSelectController.clear();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: PreferredSize(
+        preferredSize: const Size.fromHeight(38),
+        child: AppBar(
+          title: ValueListenableBuilder(
+            valueListenable: searchEnabled,
+            builder: (BuildContext context, bool value, Widget? child) {
+              return value
+                  ? MobileSearch(
+                      key: searchStateKey,
+                      onSearch: (val) => requestStateKey.currentState?.search(val),
+                      showSearch: true,
+                    )
+                  : Text(
+                      localizations.historyRecordTitle(widget.session.count, widget.session.sessionDate),
+                      style: const TextStyle(fontSize: 16),
+                    );
+            },
+          ),
+          actions: [
+            PopupMenuButton(
+              offset: const Offset(0, 30),
+              icon: const Icon(Icons.more_vert_outlined),
+              itemBuilder: (BuildContext context) {
+                return [
+                  PopupMenuItem(
+                    onTap: () {
+                      if (searchEnabled.value) {
+                        searchStateKey.currentState?.showSearch();
+                        return;
+                      }
+                      searchEnabled.value = true;
+                    },
+                    child: IconText(icon: const Icon(Icons.search), text: localizations.search),
+                  ),
+                  PopupMenuItem(
+                    onTap: () => requestStateKey.currentState?.export(context, widget.session.sessionDate),
+                    child: IconText(icon: const Icon(Icons.share), text: localizations.viewExport),
+                  ),
+                  PopupMenuItem(
+                    onTap: () async => multiSelectController.toggleSelectionMode(),
+                    child: IconText(icon: const Icon(Icons.checklist_rtl_outlined), text: localizations.select),
+                  ),
+                  PopupMenuItem(
+                    onTap: () async {
+                      final requests = requestStateKey.currentState?.currentView();
+                      if (requests == null) return;
+                      _repeatAllRequests(requests.toList(), widget.proxyServer, context: mounted ? context : null);
+                    },
+                    child: IconText(icon: const Icon(Icons.repeat), text: localizations.repeatAllRequests),
+                  ),
+                ];
+              },
+            ),
+          ],
+        ),
+      ),
+      body: futureWidget(
+        loading: true,
+        _requestsFuture,
+        (data) => RequestListWidget(
+          proxyServer: widget.proxyServer,
+          list: ListenableList(data),
+          key: requestStateKey,
+          selectionController: multiSelectController,
+          persistToDb: true,
+        ),
+      ),
+    );
   }
 }

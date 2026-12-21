@@ -147,8 +147,9 @@ class MobileHomeState extends State<MobileHomePage> implements EventListener, Li
     proxyServer = ProxyServer(widget.configuration);
     proxyServer.addListener(this);
     proxyServer.start();
-    // Initialize persistent SQLite traffic DB & load saved traffic + pinned Compose items
-    unawaited(_restoreTrafficFromDb());
+    // Initialize persistent SQLite traffic DB & pinned Compose items.
+    // Past sessions remain organized in History rather than repopulating the home screen.
+    unawaited(TrafficDb.instance.init());
     if (Platform.isAndroid) {
       unawaited(RootCapture.isRunning().then((running) {
         if (running) {
@@ -207,17 +208,6 @@ class MobileHomeState extends State<MobileHomePage> implements EventListener, Li
     AppLifecycleBinding.instance.removeListener(this);
     _remoteHistorySubscription?.cancel();
     super.dispose();
-  }
-
-  Future<void> _restoreTrafficFromDb() async {
-    await TrafficDb.instance.init();
-    final saved = await TrafficDb.instance.loadAllRequests();
-    if (!mounted || saved.isEmpty) return;
-    final existingIds = MobileApp.container.source.map((e) => e.requestId).toSet();
-    final toInsert = saved.where((e) => !existingIds.contains(e.requestId)).toList();
-    if (toInsert.isEmpty) return;
-    MobileApp.container.source.insertAll(0, toInsert);
-    MobileApp.requestStateKey.currentState?.reloadFromContainer();
   }
 
   void toRequestsView(HistoryItem item, HistoryStorage storage) {}
@@ -623,12 +613,12 @@ class _MobileAppBar extends StatelessWidget implements PreferredSizeWidget {
 
   Future<void> _onClear(BuildContext context, AppLocalizations localizations) async {
     if (!appConfiguration.clearConfirm) {
-      MobileApp.requestStateKey.currentState?.clean(clearDb: true);
+      MobileApp.requestStateKey.currentState?.clean(clearDb: false);
       return;
     }
 
     showConfirmDialog(context, title: localizations.clearConfirm, onConfirm: () {
-      MobileApp.requestStateKey.currentState?.clean(clearDb: true);
+      MobileApp.requestStateKey.currentState?.clean(clearDb: false);
     });
   }
 

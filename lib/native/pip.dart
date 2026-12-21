@@ -16,7 +16,7 @@ class PictureInPicture {
     ..setMethodCallHandler((call) async {
       logger.d("pictureInPicture MethodCallHandler ${call.method}");
       if (call.method == 'cleanSession') {
-        MobileApp.requestStateKey.currentState?.clean(clearDb: true);
+        MobileApp.requestStateKey.currentState?.clean(clearDb: false);
       } else if (call.method == 'toggleRootCapture') {
         if (RootCapture.isActive.value) {
           await RootCapture.stop();

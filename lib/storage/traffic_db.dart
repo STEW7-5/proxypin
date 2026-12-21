@@ -66,6 +66,27 @@ class ReplaceSummary {
 ///
 /// Traffic stored here is NEVER automatically purged or expired. Rows are deleted
 /// only when the user explicitly removes an item, deletes selected items, or clears all.
+class DbSessionSummary {
+  final String sessionDate;
+  final int count;
+  final int totalBytes;
+  final int latestTime;
+
+  const DbSessionSummary({
+    required this.sessionDate,
+    required this.count,
+    required this.totalBytes,
+    required this.latestTime,
+  });
+
+  String get formattedSize {
+    if (totalBytes >= 1024 * 1024) {
+      return '${(totalBytes / (1024 * 1024)).toStringAsFixed(1)}MB';
+    }
+    return '${(totalBytes / 1024).toStringAsFixed(1)}KB';
+  }
+}
+
 class TrafficDb {
   TrafficDb._();
 
@@ -444,6 +465,67 @@ class TrafficDb {
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
+    });
+  }
+
+  /// Load persisted SQLite sessions grouped by date (newest first) for History view.
+  Future<List<DbSessionSummary>> loadSessionSummaries() async {
+    try {
+      final db = await database;
+      final rows = await db.rawQuery('''
+        SELECT
+          session_date,
+          COUNT(*) as cnt,
+          SUM(COALESCE(request_size, 0) + COALESCE(response_size, 0)) as total_bytes,
+          MAX(request_time) as latest_time
+        FROM $_trafficTable
+        GROUP BY session_date
+        ORDER BY session_date DESC
+      ''');
+      return rows
+          .map((row) => DbSessionSummary(
+                sessionDate: (row['session_date'] as String?) ?? '',
+                count: (row['cnt'] as num?)?.toInt() ?? 0,
+                totalBytes: (row['total_bytes'] as num?)?.toInt() ?? 0,
+                latestTime: (row['latest_time'] as num?)?.toInt() ?? 0,
+              ))
+          .where((s) => s.sessionDate.isNotEmpty && s.count > 0)
+          .toList();
+    } catch (e, st) {
+      logger.e('TrafficDb loadSessionSummaries failed', error: e, stackTrace: st);
+      return [];
+    }
+  }
+
+  /// Load all persisted requests for a specific date (oldest first).
+  Future<List<HttpRequest>> loadRequestsByDate(String sessionDate) async {
+    try {
+      final db = await database;
+      final rows = await db.query(
+        _trafficTable,
+        where: 'session_date = ?',
+        whereArgs: [sessionDate],
+        orderBy: 'request_time ASC',
+      );
+      final result = <HttpRequest>[];
+      for (final row in rows) {
+        try {
+          result.add(_rowToHttpRequest(row));
+        } catch (e) {
+          logger.w('Skipping corrupted TrafficDb row ${row['request_id']}: $e');
+        }
+      }
+      return result;
+    } catch (e, st) {
+      logger.e('TrafficDb loadRequestsByDate failed', error: e, stackTrace: st);
+      return [];
+    }
+  }
+
+  /// Delete all persisted requests for a specific date (explicit user action).
+  Future<void> deleteByDate(String sessionDate) {
+    return _enqueueWrite((db) async {
+      await db.delete(_trafficTable, where: 'session_date = ?', whereArgs: [sessionDate]);
     });
   }
 
